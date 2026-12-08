@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+/// @title TwoPartyEscrow
+/// @notice Simple escrow agreement between an owner (payer) and a receiver (payee).
+///         The owner locks ETH in the contract. The funds can then be:
+///           - released to the receiver by the owner (deal completed),
+///           - refunded to the owner by the receiver (receiver cancels), or
+///           - reclaimed by the owner after the deadline if never released.
+contract TwoPartyEscrow {
+    // ---------------------------------------------------------------------
+    // Types
+    // ---------------------------------------------------------------------
+
+    enum State {
+        AwaitingDeposit,
+        Funded,
+        Released,
+        Refunded
+    }
+
+    // ---------------------------------------------------------------------
+    // Storage
+    // ---------------------------------------------------------------------
+
+    address public immutable owner;
+    address public immutable receiver;
+    uint256 public immutable deadline; // unix timestamp after which owner may reclaim
+
+    uint256 public amount;
+    State public state;
+
+    bool private _locked; // reentrancy guard
+
+    // ---------------------------------------------------------------------
+    // Events
+    // ---------------------------------------------------------------------
+
+    event Deposited(address indexed owner, uint256 amount);
+    event Released(address indexed receiver, uint256 amount);
+    event Refunded(address indexed owner, uint256 amount);
+
+    // ---------------------------------------------------------------------
+    // Errors
+    // ---------------------------------------------------------------------
+
+    error NotOwner();
+    error NotReceiver();
+    error InvalidState(State current);
+    error InvalidAddress();
+    error InvalidDeadline();
+    error ZeroAmount();
+    error DeadlineNotReached();
+    error TransferFailed();
+    error Reentrancy();
+
+    // ---------------------------------------------------------------------
+    // Modifiers
+    // ---------------------------------------------------------------------
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    modifier onlyReceiver() {
+        if (msg.sender != receiver) revert NotReceiver();
+        _;
+    }
+
+    modifier inState(State expected) {
+        if (state != expected) revert InvalidState(state);
+        _;
+    }
+
+    modifier nonReentrant() {
+        if (_locked) revert Reentrancy();
+        _locked = true;
+        _;
+        _locked = false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Constructor
+    // ---------------------------------------------------------------------
+
+    /// @param _receiver  Address that will receive the funds.
+    /// @param _deadline  Unix timestamp after which the owner can reclaim unreleased funds.
+    /// @dev   The deployer becomes the owner. ETH may be sent at deployment to fund immediately.
+    constructor(address _receiver, uint256 _deadline) payable {
+        if (_receiver == address(0) || _receiver == msg.sender) revert InvalidAddress();
+        if (_deadline <= block.timestamp) revert InvalidDeadline();
+
+        owner = msg.sender;
+        receiver = _receiver;
+        deadline = _deadline;
+
+        if (msg.value > 0) {
+            amount = msg.value;
+            state = State.Funded;
+            emit Deposited(msg.sender, msg.value);
+        } else {
+            state = State.AwaitingDeposit;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Owner actions
+    // ---------------------------------------------------------------------
+
+    /// @notice Owner deposits the escrowed ETH (if not funded at deployment).
+    function deposit() external payable onlyOwner inState(State.AwaitingDeposit) {
+        if (msg.value == 0) revert ZeroAmount();
+        amount = msg.value;
+        state = State.Funded;
+        emit Deposited(msg.sender, msg.value);
+    }
+
+    /// @notice Owner confirms the deal and releases funds to the receiver.
+    function release() external onlyOwner inState(State.Funded) nonReentrant {
+        uint256 value = amount;
+        amount = 0;
+        state = State.Released;
+
+        _send(receiver, value);
+        emit Released(receiver, value);
+    }
+
+    /// @notice Owner reclaims the funds after the deadline if they were never released.
+    function reclaimAfterDeadline() external onlyOwner inState(State.Funded) nonReentrant {
+        if (block.timestamp < deadline) revert DeadlineNotReached();
+
+        uint256 value = amount;
+        amount = 0;
+        state = State.Refunded;
+
+        _send(owner, value);
+        emit Refunded(owner, value);
+    }
+
+    // ---------------------------------------------------------------------
+    // Receiver actions
+    // ---------------------------------------------------------------------
+
+    /// @notice Receiver voluntarily cancels and returns the funds to the owner.
+    function refund() external onlyReceiver inState(State.Funded) nonReentrant {
+        uint256 value = amount;
+        amount = 0;
+        state = State.Refunded;
+
+        _send(owner, value);
+        emit Refunded(owner, value);
+    }
+
+    // ---------------------------------------------------------------------
+    // Views
+    // ---------------------------------------------------------------------
+
+    function balance() external view returns (uint256) {
+        return address(this).balance;
+    }
+
+    function timeLeft() external view returns (uint256) {
+        return block.timestamp >= deadline ? 0 : deadline - block.timestamp;
+    }
+
+    // ---------------------------------------------------------------------
+    // Internal
+    // ---------------------------------------------------------------------
+
+    function _send(address to, uint256 value) private {
+        (bool ok, ) = payable(to).call{value: value}("");
+        if (!ok) revert TransferFailed();
+    }
+
+    /// @dev Reject plain ETH transfers so funds only enter through deposit().
+    receive() external payable {
+        revert();
+    }
+}
