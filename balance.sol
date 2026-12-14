@@ -13,6 +13,9 @@ contract MyContract {
         return address(this).balance;
 
     }
-
+    function pay(address payable addr) public payable {
+        (bool sent, ) = addr.call{value: 1 ether}("");
+        require(sent, "Error sending eth.");
+    }
 
 }
